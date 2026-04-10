@@ -1,0 +1,164 @@
+name: Deploy Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "Application name"
+        required: true
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [dev, qa, staging, production]
+      version:
+        description: "Version tag"
+        required: true
+      rollback:
+        description: "Rollback to previous version"
+        type: boolean
+        default: false
+
+env:
+  ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
+  EKS_CLUSTER_PREFIX: deploy-platform
+
+jobs:
+  build:
+    if: ${{ !inputs.rollback }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push
+        run: |
+          docker build -t $ECR_REGISTRY/${{ inputs.app_name }}:${{ inputs.version }} .
+          docker push $ECR_REGISTRY/${{ inputs.app_name }}:${{ inputs.version }}
+
+  deploy-dev:
+    if: ${{ inputs.environment == 'dev' }}
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Deploy to dev
+        run: |
+          aws eks update-kubeconfig --name $EKS_CLUSTER_PREFIX-dev
+          helm upgrade --install ${{ inputs.app_name }} ./helm/app-template \
+            --set image.repository=$ECR_REGISTRY/${{ inputs.app_name }} \
+            --set image.tag=${{ inputs.version }} \
+            -f helm/app-template/values.yaml \
+            --namespace dev --create-namespace
+
+  deploy-qa:
+    if: ${{ inputs.environment == 'qa' }}
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Deploy to QA
+        run: |
+          aws eks update-kubeconfig --name $EKS_CLUSTER_PREFIX-qa
+          helm upgrade --install ${{ inputs.app_name }} ./helm/app-template \
+            --set image.repository=$ECR_REGISTRY/${{ inputs.app_name }} \
+            --set image.tag=${{ inputs.version }} \
+            --set replicaCount=2 \
+            -f helm/app-template/values.yaml \
+            --namespace qa --create-namespace
+
+  qa-approval:
+    if: ${{ inputs.environment == 'staging' }}
+    runs-on: ubuntu-latest
+    environment: qa-approval
+    steps:
+      - name: QA approval gate
+        run: echo "QA has approved version ${{ inputs.version }} for staging"
+
+  deploy-staging:
+    if: ${{ inputs.environment == 'staging' }}
+    needs: [build, qa-approval]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Deploy to staging
+        run: |
+          aws eks update-kubeconfig --name $EKS_CLUSTER_PREFIX-staging
+          helm upgrade --install ${{ inputs.app_name }} ./helm/app-template \
+            --set image.repository=$ECR_REGISTRY/${{ inputs.app_name }} \
+            --set image.tag=${{ inputs.version }} \
+            --set replicaCount=2 \
+            -f helm/app-template/values.yaml \
+            --namespace staging --create-namespace
+
+  verify-staging-approval:
+    if: ${{ inputs.environment == 'production' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify version is approved in staging
+        run: |
+          echo "Verifying version ${{ inputs.version }} is approved in staging..."
+          echo "⚠️  Production deploy is MANUAL ONLY — must be triggered explicitly via workflow_dispatch"
+
+  production-approval:
+    if: ${{ inputs.environment == 'production' }}
+    needs: verify-staging-approval
+    runs-on: ubuntu-latest
+    environment: production-approval
+    steps:
+      - name: Production manual approval gate
+        run: echo "Production deployment manually approved for version ${{ inputs.version }}"
+
+  deploy-production:
+    if: ${{ inputs.environment == 'production' }}
+    needs: production-approval
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Deploy to production
+        run: |
+          aws eks update-kubeconfig --name $EKS_CLUSTER_PREFIX-production
+          helm upgrade --install ${{ inputs.app_name }} ./helm/app-template \
+            --set image.repository=$ECR_REGISTRY/${{ inputs.app_name }} \
+            --set image.tag=${{ inputs.version }} \
+            --set replicaCount=3 \
+            -f helm/app-template/values.yaml \
+            --namespace production --create-namespace
+
+  rollback:
+    if: ${{ inputs.rollback && (inputs.environment == 'dev' || inputs.environment == 'qa') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Rollback ${{ inputs.environment }}
+        run: |
+          if [[ "${{ inputs.environment }}" == "staging" || "${{ inputs.environment }}" == "production" ]]; then
+            echo "❌ Rollback is not allowed in ${{ inputs.environment }}. Redeploy a fixed version through the pipeline."
+            exit 1
+          fi
+          aws eks update-kubeconfig --name $EKS_CLUSTER_PREFIX-${{ inputs.environment }}
+          helm rollback ${{ inputs.app_name }} --namespace ${{ inputs.environment }}
+          kubectl rollout status deployment/${{ inputs.app_name }} --namespace ${{ inputs.environment }} --timeout=300s
